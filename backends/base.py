@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -12,34 +12,59 @@ class BadRequestError(ValueError):
 
 
 @dataclass
+class ToolCall:
+    """A complete tool call requested by the model, in OpenAI terms."""
+
+    id: str
+    name: str
+    arguments: str  # JSON text, as in OpenAI's function.arguments
+
+
+@dataclass
+class ToolCallDelta:
+    """Part of a streamed tool call.
+
+    The first delta of a call carries `id` and `name`. Later deltas only add `arguments`
+    text. `index` numbers the tool calls of one reply from 0, as OpenAI streaming does.
+    """
+
+    index: int
+    id: str | None = None
+    name: str | None = None
+    arguments: str = ""
+
+
+@dataclass
 class Completion:
     """A finished reply plus why it ended (an OpenAI finish_reason value)."""
 
     text: str
     finish_reason: str = "stop"
+    tool_calls: list[ToolCall] = field(default_factory=list)
 
 
 class TextStream:
-    """Async iterator of text chunks that also records why the reply ended.
+    """Async iterator of reply parts that also records why the reply ended.
 
-    `finish_reason` is an OpenAI value ("stop", "length", "content_filter") and is only
-    set once the backend has reported it, which is normally just before iteration ends.
+    Each item is either a text chunk (`str`) or a `ToolCallDelta`.
+    `finish_reason` is an OpenAI value ("stop", "length", "tool_calls", "content_filter")
+    and is only set once the backend has reported it, normally just before iteration ends.
     """
 
     def __init__(self) -> None:
         self.finish_reason: str | None = None
         # Set when the backend failed after the reply had already started streaming.
         self.error: str | None = None
-        self._source: AsyncIterator[str] | None = None
+        self._source: AsyncIterator[str | ToolCallDelta] | None = None
 
-    def attach(self, source: AsyncIterator[str]) -> "TextStream":
+    def attach(self, source: AsyncIterator[str | ToolCallDelta]) -> "TextStream":
         self._source = source
         return self
 
     def __aiter__(self) -> "TextStream":
         return self
 
-    async def __anext__(self) -> str:
+    async def __anext__(self) -> str | ToolCallDelta:
         if self._source is None:
             raise StopAsyncIteration
         return await self._source.__anext__()
@@ -61,7 +86,7 @@ class Backend(ABC):
 
     @abstractmethod
     async def stream(self, messages: list[dict[str, Any]], **kwargs) -> TextStream:
-        """Start a streamed reply and return an async iterator of text chunks."""
+        """Start a streamed reply and return an async iterator of text chunks and tool call deltas."""
 
     @abstractmethod
     def model_card(self) -> dict[str, Any]:
