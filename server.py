@@ -78,14 +78,18 @@ class ChatRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     stop: str | list[str] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
 
     def backend_params(self) -> dict[str, Any]:
-        """Sampling parameters forwarded to the backend (None values are left out)."""
+        """Parameters forwarded to the backend (None values are left out)."""
         params = {
             "max_tokens": self.max_completion_tokens or self.max_tokens,
             "temperature": self.temperature,
             "top_p": self.top_p,
             "stop": self.stop,
+            "tools": self.tools,
+            "tool_choice": self.tool_choice,
         }
         return {k: v for k, v in params.items() if v is not None}
 
@@ -122,7 +126,8 @@ async def _sse_chat_chunks(chunks, model: str):
     created = int(time.time())
     started = time.monotonic()
     text_chunks = 0  # pieces of text received from the backend
-    frames_sent = 0  # text events sent to the client after batching
+    tool_calls = 0  # tool calls started by the model
+    frames_sent = 0  # content events sent to the client after batching
     finished = False
     failed = False
 
@@ -136,23 +141,57 @@ async def _sse_chat_chunks(chunks, model: str):
         }
         return f"data: {json.dumps(payload)}\n\n"
 
+    def content_frames(parts: list) -> list[str]:
+        """Turn buffered parts into frames. Neighbouring text, and neighbouring argument
+        pieces of the same tool call, are joined into one frame each."""
+        merged: list = []
+        for part in parts:
+            last = merged[-1] if merged else None
+            if isinstance(part, str):
+                if isinstance(last, str):
+                    merged[-1] = last + part
+                else:
+                    merged.append(part)
+            elif isinstance(last, ToolCallDelta) and last.index == part.index and part.id is None:
+                merged[-1] = ToolCallDelta(last.index, last.id, last.name, last.arguments + part.arguments)
+            else:
+                merged.append(part)
+
+        frames = []
+        for part in merged:
+            if isinstance(part, str):
+                frames.append(frame({"content": part}))
+                continue
+            call: dict[str, Any] = {"index": part.index, "function": {"arguments": part.arguments}}
+            if part.id is not None:
+                # The first frame of a tool call carries its id and name.
+                call["id"] = part.id
+                call["type"] = "function"
+                call["function"]["name"] = part.name
+            frames.append(frame({"tool_calls": [call]}))
+        return frames
+
     try:
         yield frame({"role": "assistant", "content": ""})
-        buffer: list[str] = []
+        buffer: list = []
         last_flush = time.monotonic()
-        async for text in chunks:
-            text_chunks += 1
-            buffer.append(text)
-            # The buffer is only checked when a new piece arrives, so text never waits
+        async for part in chunks:
+            if isinstance(part, ToolCallDelta):
+                tool_calls += part.id is not None
+            else:
+                text_chunks += 1
+            buffer.append(part)
+            # The buffer is only checked when a new piece arrives, so nothing waits
             # longer than the gap between two pieces from the backend.
             if time.monotonic() - last_flush >= STREAM_FLUSH_INTERVAL:
-                yield frame({"content": "".join(buffer)})
-                frames_sent += 1
+                for content in content_frames(buffer):
+                    yield content
+                    frames_sent += 1
                 buffer = []
                 last_flush = time.monotonic()
-        if buffer:
-            # Send the remaining text before the error or finish event.
-            yield frame({"content": "".join(buffer)})
+        # Send what is left before the error or finish event.
+        for content in content_frames(buffer):
+            yield content
             frames_sent += 1
         error = getattr(chunks, "error", None)
         if error:
@@ -177,7 +216,7 @@ async def _sse_chat_chunks(chunks, model: str):
             state = "failed mid-stream"
         else:
             state = "completed" if finished else "ended early (client disconnected or error)"
-        print(f"[stream] {completion_id} {state} after {time.monotonic() - started:.1f}s, {text_chunks} text chunks sent as {frames_sent} frames", flush=True)
+        print(f"[stream] {completion_id} {state} after {time.monotonic() - started:.1f}s, {text_chunks} text chunks and {tool_calls} tool calls sent as {frames_sent} frames", flush=True)
 
 
 def _responses_to_messages(input_messages: list[dict]) -> list[dict]:
@@ -226,12 +265,21 @@ async def chat_completions(req: ChatRequest):
 
     result = await backend.complete_full(messages, is_new=is_new, **req.backend_params())
 
+    message: dict[str, Any] = {"role": "assistant", "content": result.text}
+    if result.tool_calls:
+        # OpenAI sends content null when the reply is only tool calls.
+        message["content"] = result.text or None
+        message["tool_calls"] = [
+            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+            for c in result.tool_calls
+        ]
+
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": req.model,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": result.text}, "finish_reason": result.finish_reason}],
+        "choices": [{"index": 0, "message": message, "finish_reason": result.finish_reason}],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
     }
 
