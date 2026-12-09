@@ -13,11 +13,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from backends import BedrockBackend
-from backends.base import Backend, BadRequestError
+from backends.base import Backend, BadRequestError, ToolCallDelta
 
 BACKENDMODEL = "global.anthropic.claude-sonnet-5-5"
 BACKENDREGION = "eu-north-1"
 BACKENDMAXTOKENS = 64000  # max output tokens per reply (Bedrock's default is much lower)
+BACKENDMINTOKENS = 16000  # floor for output tokens; raises smaller client caps (e.g. 4096)
 BACKENDTIMEOUT = 300  # seconds Bedrock may stay silent before the call is abandoned
 STREAM_FLUSH_INTERVAL = 0.05 # Streamed text is collected and sent to the client at most this often (seconds)
 API_KEY = "DENNIS_HEITMANN_PROXY_API_KEY"
